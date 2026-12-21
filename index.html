@@ -10,9 +10,9 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   <link rel="stylesheet" href="./style.css" />
-  <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
-  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+  <script src="./vendor/supabase.js"></script>
+  <script src="./vendor/chart.umd.js"></script>
+  <script src="./vendor/xlsx.full.min.js"></script>
 </head>
 <body>
   <div id="appRoot">
@@ -195,6 +195,144 @@
     function tabSet(k, v) { try { sessionStorage.setItem(k, v); } catch {} }
     function tabRemove(k) { try { sessionStorage.removeItem(k); } catch {} }
 
+    /* ==================== LAPISAN OFFLINE (HUB) ==================== */
+    const OFF = {
+      cfg: 'ut_cfg_v1',
+      chk: 'ut_chk_v1',
+      draft: sid => 'ut_draft_' + sid,
+      srv: sid => 'ut_srv_' + sid,
+      sub: sid => 'ut_sub_' + sid
+    };
+    const photoPrev = {};
+    let syncing = false;
+
+    function lsJson(k) { try { return JSON.parse(localStorage.getItem(k) || 'null'); } catch { return null; } }
+    function lsSet(k, v) { try { localStorage.setItem(k, JSON.stringify(v)); return true; } catch { return false; } }
+    function withTimeout(p, ms = 10000) {
+      return Promise.race([p, new Promise((_, rej) => setTimeout(() => rej(new Error('Koneksi lambat atau terputus')), ms))]);
+    }
+
+    function idbOpen() {
+      return new Promise((res, rej) => {
+        const r = indexedDB.open('ut_audit_offline', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('photos');
+        r.onsuccess = () => res(r.result);
+        r.onerror = () => rej(r.error);
+      });
+    }
+    async function idbPut(k, v) {
+      const d = await idbOpen();
+      return new Promise((res, rej) => { const tx = d.transaction('photos', 'readwrite'); tx.objectStore('photos').put(v, k); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); });
+    }
+    async function idbGet(k) {
+      const d = await idbOpen();
+      return new Promise((res, rej) => { const rq = d.transaction('photos', 'readonly').objectStore('photos').get(k); rq.onsuccess = () => res(rq.result || null); rq.onerror = () => rej(rq.error); });
+    }
+    async function idbDel(k) {
+      const d = await idbOpen();
+      return new Promise((res, rej) => { const tx = d.transaction('photos', 'readwrite'); tx.objectStore('photos').delete(k); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); });
+    }
+
+    function hubSid() { return `${currentUser.hub_name}_${state.tahun}_${state.kuartal}`; }
+    function isPendingAns(a) { return Boolean(a && (a._photoPending || (a._dirty && (a.yes_no || a.evidence_url)))); }
+    function pendingCount() { return Object.values(state.answers).filter(isPendingAns).length; }
+    function persistDraft() {
+      if (!currentUser || currentUser.role === 'HO') return;
+      const out = {};
+      Object.entries(state.answers).forEach(([no, a]) => { if (a && a._dirty) out[no] = a; });
+      lsSet(OFF.draft(hubSid()), out);
+    }
+    function photoSrc(a, no) { return (a && a.evidence_url) || photoPrev[no] || ''; }
+
+    function buildAuditRow(item, sid) {
+      const a = state.answers[item.no] || {};
+      return {
+        row_key: `${sid}_${item.no}`,
+        session_id: sid,
+        hub_name: currentUser.hub_name,
+        tahun: state.tahun,
+        kuartal: state.kuartal,
+        no: item.no,
+        dimension: item.dimension,
+        element: item.element,
+        sub_element: item.sub_element,
+        yes_no: a.yes_no || '',
+        kondisi: a.kondisi || '',
+        remarks: a.remarks || '',
+        evidence_url: a.evidence_url || '',
+        pica_status: a.yes_no === 'No' ? (a.pica_status || 'Open') : '',
+        target_date: a.yes_no === 'No' ? (a.target_date || '') : '',
+        follow_up_note: a.yes_no === 'No' ? (a.follow_up_note || '') : '',
+        updated_at: new Date().toISOString()
+      };
+    }
+
+    function syncBarInner() {
+      if (!currentUser || currentUser.role === 'HO') return '';
+      const n = pendingCount();
+      const off = navigator.onLine === false;
+      if (!off && n === 0) return '';
+      const bg = off ? '#fffaeb' : '#eff8ff', bd = off ? '#fedf89' : '#b2ddff', fg = off ? '#93370d' : '#175cd3';
+      const msg = (off ? 'Offline. Isian tersimpan di HP.' : 'Online.') + (n ? ` ${n} data belum terkirim.` : '');
+      const btn = (!off && n) ? ` <button type="button" class="btn btn-sm btn-dark" style="margin-left:8px;" onclick="syncNow()">Kirim sekarang</button>` : '';
+      return `<div style="background:${bg};border:1px solid ${bd};color:${fg};border-radius:10px;padding:8px 12px;font-size:12px;font-weight:600;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:6px;flex-wrap:wrap;"><span>${msg}</span>${btn}</div>`;
+    }
+    function updateSyncBar() {
+      const el = document.getElementById('syncBarWrap');
+      if (el) el.innerHTML = syncBarInner();
+    }
+
+    async function syncPending(silent) {
+      if (syncing || !sb || !currentUser || currentUser.role === 'HO') return pendingCount() === 0;
+      if (!state.checklist.length) return false;
+      if (pendingCount() === 0) return true;
+      syncing = true;
+      const sid = hubSid();
+      try {
+        for (const [noStr, a] of Object.entries(state.answers)) {
+          if (!a || !a._photoPending) continue;
+          const no = Number(noStr);
+          const blob = await idbGet(`${sid}|${no}`);
+          if (!blob) { a._photoPending = false; continue; }
+          const path = `${state.tahun}/${state.kuartal}/${currentUser.hub_code}/No${no}_${Date.now()}.jpg`;
+          const { error } = await withTimeout(sb.storage.from('evidence-photos').upload(path, blob, { contentType: 'image/jpeg', upsert: true }), 40000);
+          if (error) throw error;
+          const { data } = sb.storage.from('evidence-photos').getPublicUrl(path);
+          a.evidence_url = data.publicUrl;
+          a._photoPending = false;
+          a._dirty = true;
+          await idbDel(`${sid}|${no}`);
+          persistDraft();
+        }
+        const rows = [];
+        state.checklist.forEach(item => {
+          const a = state.answers[item.no];
+          if (a && a._dirty && (a.yes_no || a.evidence_url)) rows.push(buildAuditRow(item, sid));
+        });
+        if (rows.length) {
+          const { error } = await withTimeout(sb.from('audit_data').upsert(rows, { onConflict: 'row_key' }), 25000);
+          if (error) throw error;
+          rows.forEach(r => { if (state.answers[r.no]) state.answers[r.no]._dirty = false; });
+        }
+        persistDraft();
+        if (!silent) showToast('Data berhasil dikirim', 'success');
+        return true;
+      } catch (err) {
+        if (!silent) showToast('Belum bisa kirim: ' + err.message, 'error');
+        return false;
+      } finally {
+        syncing = false;
+        updateSyncBar();
+      }
+    }
+    async function syncNow() { await syncPending(false); updateSyncBar(); }
+
+    window.addEventListener('online', () => {
+      updateSyncBar();
+      if (currentUser && currentUser.role !== 'HO' && state.checklist.length) syncPending(true);
+    });
+    window.addEventListener('offline', updateSyncBar);
+
     function getVaultAccounts() {
       try { const a = JSON.parse(safeGet(VAULT_KEY) || '[]'); return Array.isArray(a) ? a : []; } catch { return []; }
     }
@@ -282,29 +420,36 @@
         isLocalMode = true;
         return initLocalMode();
       }
+      let cfg = null, fresh = false;
       try {
-        const res = await fetch(API_BASE + '/api/config');
+        const res = await withTimeout(fetch(API_BASE + '/api/config'), 8000);
         if (!res.ok) throw new Error('API config tidak tersedia');
-        const cfg = await res.json();
-        if (!cfg.configured) {
-          document.getElementById('appRoot').innerHTML = `
-            <div class="container-sm">
-              <div class="card">
-                <h3 style="font-size:15px;font-weight:700;color:#b42318;margin-bottom:8px;">Konfigurasi Supabase Belum Lengkap</h3>
-                <p style="font-size:12.5px;color:#475467;margin-bottom:10px;">${cfg.issue}</p>
-                <div style="font-size:12px;background:#f9fafb;padding:12px;border-radius:10px;border:1px solid #eaecf0;">
-                  Ganti teks <code>TEMPEL_ANON_KEY_SUPABASE_ANDA_DI_SINI</code> di <b>index.html</b> dan <b>api/config.js</b> dengan kunci API Supabase Anda.
-                </div>
-              </div>
-            </div>`;
-          return;
-        }
-        sb = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, { auth: { persistSession: false } });
-        bootSession();
+        cfg = await res.json();
+        fresh = true;
       } catch {
-        isLocalMode = true;
-        initLocalMode();
+        cfg = lsJson(OFF.cfg);
+        if (cfg && !(cfg.supabaseUrl && cfg.supabaseAnonKey)) cfg = null;
       }
+      if (fresh && !cfg.configured) {
+        document.getElementById('appRoot').innerHTML = `
+          <div class="container-sm">
+            <div class="card">
+              <h3 style="font-size:15px;font-weight:700;color:#b42318;margin-bottom:8px;">Konfigurasi Supabase Belum Lengkap</h3>
+              <p style="font-size:12.5px;color:#475467;margin-bottom:10px;">${cfg.issue}</p>
+              <div style="font-size:12px;background:#f9fafb;padding:12px;border-radius:10px;border:1px solid #eaecf0;">
+                Ganti teks <code>TEMPEL_ANON_KEY_SUPABASE_ANDA_DI_SINI</code> di <b>index.html</b> dan <b>api/config.js</b> dengan kunci API Supabase Anda.
+              </div>
+            </div>
+          </div>`;
+        return;
+      }
+      if (!cfg || !window.supabase) {
+        isLocalMode = true;
+        return initLocalMode();
+      }
+      if (fresh) lsSet(OFF.cfg, { supabaseUrl: cfg.supabaseUrl, supabaseAnonKey: cfg.supabaseAnonKey });
+      sb = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, { auth: { persistSession: false } });
+      bootSession();
     }
 
     function initLocalMode() {
@@ -595,21 +740,64 @@
       document.getElementById('appRoot').innerHTML = `
         <div class="hub-mobile-shell">
           <div class="hub-mobile-frame">
-            <div style="padding:48px 20px;text-align:center;color:#667085;font-size:13px;">Memuat 93 checkpoint Self Audit (${state.kuartal} ${state.tahun})...</div>
+            <div style="padding:48px 20px;text-align:center;color:#667085;font-size:13px;">Memuat checkpoint Self Audit (${state.kuartal} ${state.tahun})...</div>
           </div>
         </div>`;
 
-      const sessionId = `${currentUser.hub_name}_${state.tahun}_${state.kuartal}`;
-      const [chkRes, audRes, sumRes] = await Promise.all([
-        sb.from('master_checklist').select('*').order('no', { ascending: true }),
-        sb.from('audit_data').select('*').eq('session_id', sessionId),
-        sb.from('summary_submit').select('*').eq('session_id', sessionId).maybeSingle()
-      ]);
-      state.checklist = (chkRes.data || []).map(normalizeChecklistRow);
+      const sessionId = hubSid();
+      let chk = null, aud = [], sum = null, online = true, errMsg = '';
+      try {
+        const [chkRes, audRes, sumRes] = await withTimeout(Promise.all([
+          sb.from('master_checklist').select('*').order('no', { ascending: true }),
+          sb.from('audit_data').select('*').eq('session_id', sessionId),
+          sb.from('summary_submit').select('*').eq('session_id', sessionId).maybeSingle()
+        ]), 10000);
+        if (chkRes.error) throw chkRes.error;
+        if (audRes.error) throw audRes.error;
+        chk = chkRes.data || [];
+        aud = audRes.data || [];
+        sum = sumRes.data || null;
+        if (chk.length) lsSet(OFF.chk, chk);
+        lsSet(OFF.srv(sessionId), aud);
+        lsSet(OFF.sub(sessionId), sum?.status_audit === 'Submitted');
+      } catch (e) {
+        online = false;
+        errMsg = e.message || '';
+        chk = lsJson(OFF.chk);
+        aud = lsJson(OFF.srv(sessionId)) || [];
+      }
+
+      if (!chk || !chk.length) {
+        document.getElementById('appRoot').innerHTML = `
+          <div class="hub-mobile-shell">
+            <div class="hub-mobile-frame">
+              <div style="padding:48px 20px;text-align:center;color:#667085;font-size:13px;">
+                <div style="font-weight:700;color:#101828;margin-bottom:6px;">Butuh sinyal untuk unduhan pertama</div>
+                Daftar checkpoint belum tersimpan di HP ini. Sambungkan internet sekali, lalu coba lagi.
+                <div style="font-size:11px;margin-top:8px;color:#98a2b3;">${errMsg}</div>
+                <button type="button" class="btn btn-dark" style="margin-top:16px;" onclick="loadHubSession()">Coba lagi</button>
+              </div>
+            </div>
+          </div>`;
+        return;
+      }
+
+      state.checklist = chk.map(normalizeChecklistRow);
       state.answers = {};
-      (audRes.data || []).forEach(r => { state.answers[Number(r.no)] = r; });
-      state.isSubmitted = sumRes.data?.status_audit === 'Submitted';
+      aud.forEach(r => { state.answers[Number(r.no)] = r; });
+      const local = lsJson(OFF.draft(sessionId)) || {};
+      Object.entries(local).forEach(([no, a]) => {
+        state.answers[Number(no)] = { ...(state.answers[Number(no)] || {}), ...a };
+      });
+      state.isSubmitted = online ? sum?.status_audit === 'Submitted' : Boolean(lsJson(OFF.sub(sessionId)));
+
+      for (const [no, a] of Object.entries(state.answers)) {
+        if (a && a._photoPending) {
+          try { const b = await idbGet(`${sessionId}|${no}`); if (b) photoPrev[no] = URL.createObjectURL(b); } catch {}
+        }
+      }
       renderHubWorkspace();
+      if (online && pendingCount() > 0) syncPending(true);
     }
 
     function renderHubWorkspace() {
@@ -752,14 +940,14 @@
                 <input type="text" placeholder="Tulis catatan temuan..." value="${(a.remarks||'').replace(/"/g,'&quot;')}" onchange="setAns(${item.no},'remarks',this.value)" />
                 <div class="photo-row">
                   <div style="display:flex;align-items:center;gap:8px;">
-                    ${a.evidence_url ? `<img src="${a.evidence_url}" alt="Bukti" class="photo-thumb" onclick="openLightbox('${a.evidence_url}')" />` : `<div class="dim-icon" style="width:34px;height:34px;">${ic('camera')}</div>`}
+                    ${photoSrc(a, item.no) ? `<img src="${photoSrc(a, item.no)}" alt="Bukti" class="photo-thumb" onclick="openLightbox('${photoSrc(a, item.no)}')" />` : `<div class="dim-icon" style="width:34px;height:34px;">${ic('camera')}</div>`}
                     <div>
                       <div style="font-size:11.5px;font-weight:700;">Foto Bukti</div>
-                      <div style="font-size:10.5px;color:#667085;">${a.evidence_url ? 'Terunggah' : 'Belum ada foto'}</div>
+                      <div style="font-size:10.5px;color:#667085;">${a._photoPending ? 'Menunggu kirim' : (a.evidence_url ? 'Terunggah' : 'Belum ada foto')}</div>
                     </div>
                   </div>
                   <label class="btn btn-dark btn-sm" style="margin:0;cursor:pointer;">
-                    ${ic('camera')} <span id="upLbl_${item.no}">${a.evidence_url ? 'Ganti' : 'Foto'}</span>
+                    ${ic('camera')} <span id="upLbl_${item.no}">${photoSrc(a, item.no) ? 'Ganti' : 'Foto'}</span>
                     <input type="file" accept="image/*" capture="environment" class="hidden" onchange="uploadPhoto(event, ${item.no})" />
                   </label>
                 </div>
@@ -786,7 +974,7 @@
                 <div id="acctMenu" class="mob-acct-menu hidden"></div>
               </div>
             </header>
-            <main class="mob-body">${mainBody}</main>
+            <main class="mob-body"><div id="syncBarWrap">${syncBarInner()}</div>${mainBody}</main>
           </div>
         </div>`;
 
@@ -806,6 +994,9 @@
       if (!state.answers[no]) state.answers[no] = {};
       state.answers[no][field] = val;
       if (field === 'yes_no' && val === 'Yes' && !state.answers[no].kondisi) state.answers[no].kondisi = 'Good';
+      state.answers[no]._dirty = true;
+      persistDraft();
+      updateSyncBar();
       if (field === 'yes_no') renderHubWorkspace();
     }
 
@@ -813,71 +1004,66 @@
       const file = e.target.files?.[0];
       if (!file) return;
       const lbl = document.getElementById(`upLbl_${no}`);
-      if (lbl) lbl.textContent = 'Mengunggah...';
+      if (lbl) lbl.textContent = 'Memproses...';
       try {
-        const blob = await new Promise(resolve => {
+        const blob = await new Promise((resolve, reject) => {
           const reader = new FileReader();
+          reader.onerror = () => reject(new Error('Foto tidak bisa dibaca'));
           reader.onload = ev => {
             const img = new Image();
+            img.onerror = () => reject(new Error('Foto tidak valid'));
             img.onload = () => {
               const canvas = document.createElement('canvas');
               let w = img.width, h = img.height;
               if (w > 1000) { h = Math.round(h * (1000 / w)); w = 1000; }
               canvas.width = w; canvas.height = h;
               canvas.getContext('2d').drawImage(img, 0, 0, w, h);
-              canvas.toBlob(b => resolve(b), 'image/jpeg', 0.8);
+              canvas.toBlob(b => b ? resolve(b) : reject(new Error('Foto gagal diproses')), 'image/jpeg', 0.8);
             };
             img.src = ev.target.result;
           };
           reader.readAsDataURL(file);
         });
-        const path = `${state.tahun}/${state.kuartal}/${currentUser.hub_code}/No${no}_${Date.now()}.jpg`;
-        const { error } = await sb.storage.from('evidence-photos').upload(path, blob, { contentType: 'image/jpeg', upsert: true });
-        if (error) throw error;
-        const { data } = sb.storage.from('evidence-photos').getPublicUrl(path);
-        setAns(no, 'evidence_url', data.publicUrl);
-        showToast(`Foto bukti #${no} terunggah`, 'success');
+        const sid = hubSid();
+        let uploaded = false;
+        if (navigator.onLine !== false) {
+          try {
+            const path = `${state.tahun}/${state.kuartal}/${currentUser.hub_code}/No${no}_${Date.now()}.jpg`;
+            const { error } = await withTimeout(sb.storage.from('evidence-photos').upload(path, blob, { contentType: 'image/jpeg', upsert: true }), 25000);
+            if (error) throw error;
+            const { data } = sb.storage.from('evidence-photos').getPublicUrl(path);
+            setAns(no, 'evidence_url', data.publicUrl);
+            state.answers[no]._photoPending = false;
+            try { await idbDel(`${sid}|${no}`); } catch {}
+            delete photoPrev[no];
+            persistDraft();
+            uploaded = true;
+            showToast(`Foto bukti #${no} terunggah`, 'success');
+          } catch { uploaded = false; }
+        }
+        if (!uploaded) {
+          await idbPut(`${sid}|${no}`, blob);
+          photoPrev[no] = URL.createObjectURL(blob);
+          if (!state.answers[no]) state.answers[no] = {};
+          state.answers[no]._photoPending = true;
+          state.answers[no]._dirty = true;
+          persistDraft();
+          showToast(`Foto #${no} disimpan di HP, dikirim saat ada sinyal`, 'success');
+        }
         renderHubWorkspace();
       } catch (err) {
-        showToast('Gagal unggah foto: ' + err.message, 'error');
-        if (lbl) lbl.textContent = 'Unggah';
+        showToast('Foto gagal disimpan: ' + err.message, 'error');
+        if (lbl) lbl.textContent = 'Foto';
       }
     }
 
     async function saveDimensionDraft() {
       const btn = document.getElementById('btnSaveDraft');
-      btn.disabled = true; btn.textContent = 'Menyimpan...';
-      const sessionId = `${currentUser.hub_name}_${state.tahun}_${state.kuartal}`;
-      const rows = state.checklist
-        .filter(c => c.dimension === state.activeDim)
-        .filter(c => state.answers[c.no]?.yes_no || state.answers[c.no]?.evidence_url)
-        .map(item => {
-          const a = state.answers[item.no];
-          return {
-            row_key: `${sessionId}_${item.no}`,
-            session_id: sessionId,
-            hub_name: currentUser.hub_name,
-            tahun: state.tahun,
-            kuartal: state.kuartal,
-            no: item.no,
-            dimension: item.dimension,
-            element: item.element,
-            sub_element: item.sub_element,
-            yes_no: a.yes_no || '',
-            kondisi: a.kondisi || '',
-            remarks: a.remarks || '',
-            evidence_url: a.evidence_url || '',
-            pica_status: a.yes_no === 'No' ? (a.pica_status || 'Open') : '',
-            target_date: a.yes_no === 'No' ? (a.target_date || '') : '',
-            follow_up_note: a.yes_no === 'No' ? (a.follow_up_note || '') : '',
-            updated_at: new Date().toISOString()
-          };
-        });
-      if (rows.length) {
-        const { error } = await sb.from('audit_data').upsert(rows, { onConflict: 'row_key' });
-        if (error) { showToast('Gagal simpan: ' + error.message, 'error'); btn.disabled = false; btn.textContent = 'Simpan Draft Dimensi'; return; }
-      }
-      showToast('Draft dimensi tersimpan', 'success');
+      if (btn) { btn.disabled = true; btn.textContent = 'Menyimpan...'; }
+      persistDraft();
+      const ok = await syncPending(true);
+      if (ok) showToast('Draft dimensi tersimpan', 'success');
+      else showToast('Tersimpan di HP. Akan dikirim saat ada sinyal.', 'success');
       state.activeDim = null;
       renderHubWorkspace();
       window.scrollTo({ top: 0, behavior: 'smooth' });
@@ -885,7 +1071,11 @@
 
     async function submitFinalAudit() {
       if (!confirm('Kirim Laporan Final? Data akan dikunci dan masuk ke Control Tower Head Office.')) return;
-      const sessionId = `${currentUser.hub_name}_${state.tahun}_${state.kuartal}`;
+      if (navigator.onLine === false) return showToast('Butuh sinyal untuk mengirim laporan final. Data Anda aman di HP.', 'error');
+      showToast('Mengirim data...', 'info');
+      const synced = await syncPending(true);
+      if (!synced || pendingCount() > 0) return showToast('Data belum terkirim semua. Cek sinyal lalu coba lagi.', 'error');
+      const sessionId = hubSid();
       const dimScores = {};
       let totalScore = 0, totalPica = 0;
       DIMS.forEach(d => {
@@ -901,22 +1091,27 @@
         totalScore += pct * WEIGHTS[d];
       });
       const finalScore = Number(totalScore.toFixed(2));
-      const { error } = await sb.from('summary_submit').upsert({
-        session_id: sessionId,
-        hub_name: currentUser.hub_name,
-        tahun: state.tahun,
-        kuartal: state.kuartal,
-        status_audit: 'Submitted',
-        tools_score: dimScores['Tools'],
-        infrastructur_score: dimScores['Infrastructur'],
-        operation_score: dimScores['Operation'],
-        people_score: dimScores['People'],
-        ci_score: dimScores['Continuous Improvements'],
-        total_score: finalScore,
-        jumlah_pica: totalPica,
-        submitted_at: new Date().toISOString()
-      }, { onConflict: 'session_id' });
+      let error = null;
+      try {
+        const r = await withTimeout(sb.from('summary_submit').upsert({
+          session_id: sessionId,
+          hub_name: currentUser.hub_name,
+          tahun: state.tahun,
+          kuartal: state.kuartal,
+          status_audit: 'Submitted',
+          tools_score: dimScores['Tools'],
+          infrastructur_score: dimScores['Infrastructur'],
+          operation_score: dimScores['Operation'],
+          people_score: dimScores['People'],
+          ci_score: dimScores['Continuous Improvements'],
+          total_score: finalScore,
+          jumlah_pica: totalPica,
+          submitted_at: new Date().toISOString()
+        }, { onConflict: 'session_id' }), 20000);
+        error = r.error;
+      } catch (e) { error = e; }
       if (error) return showToast('Gagal submit: ' + error.message, 'error');
+      lsSet(OFF.sub(sessionId), true);
       showToast(`Laporan Final terkirim! Skor ${finalScore}%`, 'success');
       loadHubSession();
     }

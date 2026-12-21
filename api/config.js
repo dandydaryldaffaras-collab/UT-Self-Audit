@@ -4,12 +4,12 @@
 export const SUPABASE_URL =
   process.env.SUPABASE_URL ||
   process.env.VITE_SUPABASE_URL ||
-  'https://gjpmputabgprmyafdppp.supabase.co';
+  'https://keicitiwinuvxjfjkqxr.supabase.co';
 
 export const SUPABASE_ANON_KEY =
   process.env.SUPABASE_ANON_KEY ||
   process.env.VITE_SUPABASE_ANON_KEY ||
-  'sb_publishable_z5T7qPDjrOlJo86qqczM_Q_L1NfxU-y';
+  'TEMPEL_ANON_KEY_SUPABASE_ANDA_DI_SINI';
 
 // URL Aplikasi Vercel Anda (dicantumkan di tombol buka aplikasi pada email)
 export const APP_URL =
@@ -28,6 +28,11 @@ export const SMTP_FROM_NAME =
   'Self Audit HUB - PT United Tractors Tbk';
 
 export default function handler(req, res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+  if (req.method === 'OPTIONS') return res.status(200).end();
+
   const url = String(SUPABASE_URL).trim().replace(/\/+$/, '');
   const anonKey = String(SUPABASE_ANON_KEY).trim();
 
