@@ -665,6 +665,7 @@
     }
 
     function logoutCurrent() {
+      stopHoRealtime();
       const oldName = currentUser?.hub_name || '';
       if (currentUser) removeAccountFromVault(currentUser.username);
       tabRemove(TAB_SESSION_KEY);
@@ -681,7 +682,149 @@
       }
     }
 
+
+    /* ==================== REALTIME HO (Supabase Realtime + cadangan polling) ==================== */
+    let hoChannel = null, hoDebounce = null, hoPoll = null, hoFlush = null;
+    let hoLiveOk = false, hoLiveAt = null, hoPendingRender = false, hoRefreshing = false;
+    const HO_DATA_TABS = ['overview', 'alerts', 'ranking', 'analytics', 'gallery'];
+
+    function computeHoDerived(sumData, audData) {
+      state.allAuditPhotos = audData.filter(a => a.evidence_url && String(a.evidence_url).startsWith('http'));
+      const descMap = {};
+      state.masterChecklist.forEach(c => { descMap[Number(c.no)] = c.description; });
+
+      const sumMap = {};
+      sumData.forEach(s => { if (s.status_audit === 'Submitted') sumMap[s.hub_name] = s; });
+
+      const todayStr = new Date().toISOString().slice(0, 10);
+      const draftCount = {}, picas = [], issueMap = {};
+
+      audData.forEach(a => {
+        draftCount[a.hub_name] = (draftCount[a.hub_name] || 0) + 1;
+        if (a.yes_no === 'No') {
+          const pStatus = a.pica_status || 'Open';
+          let urgency = 'URGENT';
+          if (pStatus === 'Fulfilled') urgency = 'FULFILLED';
+          else if (a.target_date && String(a.target_date) < todayStr) urgency = 'OVERDUE';
+          else if (a.kondisi === 'Poor') urgency = 'CRITICAL';
+          else if (pStatus === 'On Progress') urgency = 'PROGRESS';
+          picas.push({ ...a, description: descMap[Number(a.no)] || '', pica_status: pStatus, urgency });
+
+          const k = `${a.dimension}|${a.sub_element}`;
+          if (!issueMap[k]) issueMap[k] = { dimension: a.dimension, sub_element: a.sub_element, description: descMap[Number(a.no)] || '', count: 0, hubs: [] };
+          issueMap[k].count++;
+          if (!issueMap[k].hubs.includes(a.hub_name)) issueMap[k].hubs.push(a.hub_name);
+        }
+      });
+
+      state.hubSummary = (state.masterHubs || []).map(h => {
+        const s = sumMap[h.hub_name];
+        if (s) {
+          return {
+            hub_code: h.hub_code, hub_name: h.hub_name, status: 'Submitted',
+            tools: Number(s.tools_score), infra: Number(s.infrastructur_score), ops: Number(s.operation_score),
+            people: Number(s.people_score), ci: Number(s.ci_score), total: Number(s.total_score), pica: Number(s.jumlah_pica)
+          };
+        }
+        const cnt = draftCount[h.hub_name] || 0;
+        return { hub_code: h.hub_code, hub_name: h.hub_name, status: cnt > 0 ? `Draft (${cnt}/93)` : 'Pending', total: null, pica: null };
+      });
+      state.picaList = picas;
+      state.topIssues = Object.values(issueMap).sort((a, b) => b.count - a.count).slice(0, 10);
+      state.hoSig = hoSignature(sumData, audData);
+      hoLiveAt = new Date();
+    }
+
+    function hoSignature(sumData, audData) {
+      return (sumData || []).map(r => [r.session_id, r.status_audit, r.total_score, r.submitted_at].join('|')).join(';')
+        + '#' + (audData || []).map(a => [a.row_key, a.updated_at, a.yes_no, a.pica_status, a.target_date, a.evidence_url].join('|')).join(';');
+    }
+
+    function hoIsBusy() {
+      const pm = document.getElementById('picaModal');
+      if (pm && !pm.classList.contains('hidden')) return true;
+      const lb = document.getElementById('lightboxModal');
+      if (lb && !lb.classList.contains('hidden')) return true;
+      const ae = document.activeElement;
+      return Boolean(ae && ['INPUT', 'SELECT', 'TEXTAREA'].includes(ae.tagName));
+    }
+
+    function liveBadgeHtml() {
+      const t = hoLiveAt ? hoLiveAt.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : '-';
+      const on = hoLiveOk;
+      const col = on ? '#067647' : '#b54708', bg = on ? '#ecfdf3' : '#fffaeb';
+      const txt = on ? 'Live' : 'Auto 30 dtk';
+      return `<span title="Data diperbarui otomatis. Terakhir: ${t}" style="display:inline-flex;align-items:center;gap:6px;font-size:11.5px;font-weight:700;color:${col};background:${bg};border-radius:999px;padding:5px 10px;margin-right:6px;white-space:nowrap;"><span style="width:7px;height:7px;border-radius:50%;background:${col};"></span>${txt} &bull; ${t}</span>`;
+    }
+    function updateLiveBadge() {
+      const el = document.getElementById('hoLiveBadge');
+      if (el) el.innerHTML = liveBadgeHtml();
+    }
+
+    function hoRender(announce) {
+      hoPendingRender = false;
+      const y = window.scrollY;
+      renderHoView();
+      window.scrollTo(0, y);
+      if (announce) showToast('Data terbaru dari HUB masuk', 'info');
+    }
+
+    function hoAfterData(announce) {
+      if (!HO_DATA_TABS.includes(state.hoTab)) { updateLiveBadge(); return; }
+      if (hoIsBusy()) { hoPendingRender = true; updateLiveBadge(); return; }
+      hoRender(announce);
+    }
+
+    async function refreshHoLive() {
+      if (hoRefreshing || !sb || !currentUser || currentUser.role !== 'HO' || !state.masterHubs || !state.masterChecklist) return;
+      hoRefreshing = true;
+      try {
+        const [sumRes, audRes] = await withTimeout(Promise.all([
+          sb.from('summary_submit').select('*').eq('tahun', state.tahun).eq('kuartal', state.kuartal),
+          sb.from('audit_data').select('*').eq('tahun', state.tahun).eq('kuartal', state.kuartal)
+        ]), 15000);
+        if (sumRes.error || audRes.error) return;
+        const sig = hoSignature(sumRes.data, audRes.data);
+        if (sig === state.hoSig) { hoLiveAt = new Date(); updateLiveBadge(); return; }
+        computeHoDerived(sumRes.data || [], audRes.data || []);
+        hoAfterData(true);
+      } catch { /* jaringan putus: dicoba lagi pada siklus berikutnya */ }
+      finally { hoRefreshing = false; }
+    }
+
+    function scheduleHoRefresh() {
+      clearTimeout(hoDebounce);
+      hoDebounce = setTimeout(refreshHoLive, 1500);
+    }
+
+    function startHoRealtime() {
+      if (hoChannel || hoPoll) return;
+      try {
+        hoChannel = sb.channel('ho-live')
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'audit_data' }, payload => {
+            const r = (payload && ((payload.new && Object.keys(payload.new).length) ? payload.new : payload.old)) || {};
+            if (String(r.session_id || '').startsWith('__SYSTEM')) return;
+            scheduleHoRefresh();
+          })
+          .on('postgres_changes', { event: '*', schema: 'public', table: 'summary_submit' }, scheduleHoRefresh)
+          .subscribe(status => { hoLiveOk = (status === 'SUBSCRIBED'); updateLiveBadge(); });
+      } catch { hoLiveOk = false; }
+      hoPoll = setInterval(() => { if (document.visibilityState === 'visible') refreshHoLive(); }, 30000);
+      hoFlush = setInterval(() => { if (hoPendingRender && !hoIsBusy()) hoAfterData(true); }, 2500);
+    }
+
+    function stopHoRealtime() {
+      clearTimeout(hoDebounce); clearInterval(hoPoll); clearInterval(hoFlush);
+      hoPoll = null; hoFlush = null; hoLiveOk = false; hoPendingRender = false;
+      if (hoChannel) { try { sb.removeChannel(hoChannel); } catch {} hoChannel = null; }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible' && currentUser && currentUser.role === 'HO') refreshHoLive();
+    });
+
     function enterApp() {
+      stopHoRealtime();
       if (currentUser.role === 'HO') loadHoDashboard();
       else loadHubSession();
     }
@@ -1184,48 +1327,8 @@
       }
       state.appUsers = usrRes.error ? [] : (usrRes.data || []);
       state.masterChecklist = (chkRes.data || []).map(normalizeChecklistRow);
-      state.allAuditPhotos = (audRes.data || []).filter(a => a.evidence_url && String(a.evidence_url).startsWith('http'));
-      const descMap = {};
-      state.masterChecklist.forEach(c => { descMap[Number(c.no)] = c.description; });
-
-      const sumMap = {};
-      (sumRes.data || []).forEach(s => { if (s.status_audit === 'Submitted') sumMap[s.hub_name] = s; });
-
-      const todayStr = new Date().toISOString().slice(0, 10);
-      const draftCount = {}, picas = [], issueMap = {};
-
-      (audRes.data || []).forEach(a => {
-        draftCount[a.hub_name] = (draftCount[a.hub_name] || 0) + 1;
-        if (a.yes_no === 'No') {
-          const pStatus = a.pica_status || 'Open';
-          let urgency = 'URGENT';
-          if (pStatus === 'Fulfilled') urgency = 'FULFILLED';
-          else if (a.target_date && String(a.target_date) < todayStr) urgency = 'OVERDUE';
-          else if (a.kondisi === 'Poor') urgency = 'CRITICAL';
-          else if (pStatus === 'On Progress') urgency = 'PROGRESS';
-          picas.push({ ...a, description: descMap[Number(a.no)] || '', pica_status: pStatus, urgency });
-
-          const k = `${a.dimension}|${a.sub_element}`;
-          if (!issueMap[k]) issueMap[k] = { dimension: a.dimension, sub_element: a.sub_element, description: descMap[Number(a.no)] || '', count: 0, hubs: [] };
-          issueMap[k].count++;
-          if (!issueMap[k].hubs.includes(a.hub_name)) issueMap[k].hubs.push(a.hub_name);
-        }
-      });
-
-      state.hubSummary = masterHubs.map(h => {
-        const s = sumMap[h.hub_name];
-        if (s) {
-          return {
-            hub_code: h.hub_code, hub_name: h.hub_name, status: 'Submitted',
-            tools: Number(s.tools_score), infra: Number(s.infrastructur_score), ops: Number(s.operation_score),
-            people: Number(s.people_score), ci: Number(s.ci_score), total: Number(s.total_score), pica: Number(s.jumlah_pica)
-          };
-        }
-        const cnt = draftCount[h.hub_name] || 0;
-        return { hub_code: h.hub_code, hub_name: h.hub_name, status: cnt > 0 ? `Draft (${cnt}/93)` : 'Pending', total: null, pica: null };
-      });
-      state.picaList = picas;
-      state.topIssues = Object.values(issueMap).sort((a, b) => b.count - a.count).slice(0, 10);
+      computeHoDerived(sumRes.data || [], audRes.data || []);
+      startHoRealtime();
       renderHoView();
     }
 
@@ -2004,7 +2107,7 @@
               </div>
               <div class="ws-actions">
                 ${buildPeriodControlsHtml('loadHoDashboard')}
-                <button class="btn btn-light btn-sm btn-pill" onclick="loadHoDashboard()" title="Segarkan">${ic('refresh')}</button>
+                <span id="hoLiveBadge">${liveBadgeHtml()}</span><button class="btn btn-light btn-sm btn-pill" onclick="loadHoDashboard()" title="Segarkan">${ic('refresh')}</button>
                 <button class="btn btn-dark btn-sm btn-pill" onclick="exportExcel()">${ic('download')} Export</button>
               </div>
             </header>
