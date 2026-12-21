@@ -4,6 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0" />
   <title>PT UNITED TRACTORS Tbk | Digital Self Audit HUB</title>
+  <link rel="icon" type="image/png" href="./favicon.png" />
+  <link rel="apple-touch-icon" href="./apple-touch-icon.png" />
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
@@ -26,8 +28,8 @@
     // =========================================================================
     // KONFIGURASI SUPABASE (Ganti nilai SUPABASE_ANON_KEY dengan kunci Anda)
     // =========================================================================
-    const SUPABASE_URL = 'https://gjpmputabgprmyafdppp.supabase.co';
-    const SUPABASE_ANON_KEY = 'sb_publishable_z5T7qPDjrOlJo86qqczM_Q_L1NfxU-y';
+    const SUPABASE_URL = 'https://keicitiwinuvxjfjkqxr.supabase.co';
+    const SUPABASE_ANON_KEY = 'TEMPEL_ANON_KEY_SUPABASE_ANDA_DI_SINI';
 
     const TAB_SESSION_KEY = 'ut_self_audit_tab_session_v8';
     const VAULT_KEY = 'ut_self_audit_accounts_vault_v8';
@@ -185,6 +187,7 @@
     };
     let charts = {};
 
+    const API_BASE = 'https://ut-hub-self-audit-jty1.vercel.app';
     function safeGet(k) { try { return localStorage.getItem(k); } catch { return null; } }
     function safeSet(k, v) { try { localStorage.setItem(k, v); } catch {} }
     function safeRemove(k) { try { localStorage.removeItem(k); } catch {} }
@@ -280,7 +283,7 @@
         return initLocalMode();
       }
       try {
-        const res = await fetch('/api/config');
+        const res = await fetch(API_BASE + '/api/config');
         if (!res.ok) throw new Error('API config tidak tersedia');
         const cfg = await res.json();
         if (!cfg.configured) {
@@ -327,7 +330,7 @@
             <p style="font-size:12.5px;color:#667085;margin-bottom:16px;">Masukkan Project URL dan Publishable Key untuk pengujian lokal.</p>
             ${errMsg ? `<div class="alert-box">${errMsg}</div>` : ''}
             <label>Supabase Project URL</label>
-            <input type="url" id="locUrl" value="https://gjpmputabgprmyafdppp.supabase.co" required />
+            <input type="url" id="locUrl" value="https://keicitiwinuvxjfjkqxr.supabase.co" required />
             <label>Supabase Publishable / Anon Key</label>
             <input type="text" id="locKey" placeholder="sb_publishable_... atau eyJhbGci..." required />
             <button type="submit" class="btn btn-dark btn-full">Simpan &amp; Lanjutkan</button>
@@ -498,7 +501,7 @@
           if (String(data.status).toLowerCase() !== 'active') return renderLogin('Akun non-aktif. Hubungi Head Office.', Boolean(currentUser));
           currentUser = data;
         } else {
-          const res = await fetch('/api/auth', {
+          const res = await fetch(API_BASE + '/api/auth', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ username: uIn, password: pIn })
@@ -980,7 +983,7 @@
       state.emailLogs = primaryLogs.length > 0 ? primaryLogs : fallbackLogs;
 
       if (window.location.protocol !== 'file:' && !state.serverEmailProvider) {
-        fetch('/api/config').then(r => r.json()).then(c => {
+        fetch(API_BASE + '/api/config').then(r => r.json()).then(c => {
           if (c && c.emailProvider) state.serverEmailProvider = c.emailProvider;
         }).catch(() => {});
       }
@@ -2099,7 +2102,7 @@
         kuartal: state.kuartal,
         jumlahPica: sampleOpen,
         statusAudit: sampleStatus,
-        appUrl: window.location.origin || 'https://ut-hub-self-audit-jty1.vercel.app'
+        appUrl: API_BASE
       };
       const isPica = mode === 'pica_reminder';
       const isMonthly = mode === 'monthly_reminder';
@@ -2273,7 +2276,7 @@
       const box = document.getElementById('emailTriggerStatus') || document.getElementById('picaReminderStatus');
       if (box) box.innerHTML = '<span class="badge b-amber">Sedang mengirim email via SMTP Vercel...</span>';
       try {
-        const res = await fetch('/api/notify-quarterly', {
+        const res = await fetch(API_BASE + '/api/notify-quarterly', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -2284,7 +2287,7 @@
             includeSubmitted,
             smtpConfig: state.smtpConfig || {},
             customTemplate,
-            appUrl: window.location.origin
+            appUrl: API_BASE
           })
         });
         const data = await res.json();

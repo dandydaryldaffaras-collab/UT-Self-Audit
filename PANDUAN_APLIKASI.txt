@@ -1,0 +1,30 @@
+PANDUAN SINGKAT JADI APLIKASI ANDROID (Capacitor)
+
+SEBELUM MULAI
+1. Deploy dulu folder ini ke Vercel (push ke GitHub). Fungsi api/ sudah diberi izin CORS.
+2. Cek di browser: https://ut-hub-self-audit-jty1.vercel.app/api/config harus menampilkan JSON.
+3. Pastikan SMTP_HOST, SMTP_USER, SMTP_PASS sudah diisi di Vercel (Environment Variables) kalau mau email jalan.
+
+LANGKAH DI TERMINAL VS CODE (di folder project ini)
+   npm install
+   npm install @capacitor/core @capacitor/android
+   npm install -D @capacitor/cli
+   npx cap add android
+   npx cap sync android
+   npx cap open android
+
+Catatan:
+- File capacitor.config.json sudah disiapkan (appId com.ut.selfaudit, webDir www). Jangan jalankan "npx cap init" lagi.
+- Tambahkan izin kamera di android/app/src/main/AndroidManifest.xml sebelum tag <application:
+     <uses-permission android:name="android.permission.CAMERA" />
+- Setiap kali index.html atau style.css berubah: salin ulang ke folder www, lalu jalankan "npx cap sync android".
+- Di Android Studio: Build > Build Bundle(s) / APK(s) > Build APK(s).
+- Uji di HP: login, isi checklist, foto bukti, dan tombol Export Excel.
+
+IKON APLIKASI & LOGO WEB (sudah termasuk di paket ini)
+- Ikon tab web: favicon.png dan apple-touch-icon.png (sudah dipasang di index.html dan www).
+- Ikon aplikasi HP: folder assets. Jalankan sekali:
+     npm install -D @capacitor/assets
+     npx capacitor-assets generate --android
+     npx cap sync android
+  lalu build APK baru. Kalau ikon lama masih tampil, hapus aplikasi lama di HP lalu pasang ulang.
